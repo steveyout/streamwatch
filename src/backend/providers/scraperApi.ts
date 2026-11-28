@@ -923,13 +923,146 @@ function buildSingleSourceStream(
   };
 }
 
+let cachedHevcSupport: boolean | null = null;
+const prewarmedKeys = new Set<string>();
+const SW_HEALTH_KEY = "sw_provider_health_v1";
+const SW_HEALTH_TTL_MS = 15 * 60 * 1000;
+
+function supportsHevcPlaybackSync(): boolean {
+  if (cachedHevcSupport !== null) return cachedHevcSupport;
+  if (typeof window === "undefined") return true;
+  try {
+    const video = document.createElement("video");
+    const hvc1 = video.canPlayType('video/mp4; codecs="hvc1.1.6.L120.90"');
+    const hev1 = video.canPlayType('video/mp4; codecs="hev1.1.6.L120.90"');
+    cachedHevcSupport = Boolean(
+      hvc1 === "probably" ||
+        hev1 === "probably" ||
+        hvc1 === "maybe" ||
+        hev1 === "maybe",
+    );
+    if (navigator?.mediaCapabilities?.decodingInfo) {
+      navigator.mediaCapabilities
+        .decodingInfo({
+          type: "file",
+          video: {
+            contentType: 'video/mp4; codecs="hvc1.1.6.L120.90"',
+            width: 3840,
+            height: 2160,
+            bitrate: 15000000,
+            framerate: 30,
+          },
+        })
+        .then((info) => {
+          if (info && typeof info.supported === "boolean") {
+            cachedHevcSupport = info.supported;
+          }
+        })
+        .catch(() => {});
+    }
+    return cachedHevcSupport;
+  } catch {
+    cachedHevcSupport = true;
+    return true;
+  }
+}
+
+function isLikelyHevc4kSource(s: any): boolean {
+  if (!s) return false;
+  const codec = String(s.codec || "").toLowerCase();
+  if (codec.includes("hevc") || codec.includes("h265")) return true;
+  const q = String(s.quality || "").toLowerCase();
+  const url = String(s.url || "").toLowerCase();
+  return (
+    (q.includes("4k") || q.includes("2160")) &&
+    (url.includes(".mp4") || url.includes("bcdn4.hakunaymatata.com"))
+  );
+}
+
+function getProviderHealthPenalty(providerId: string): number {
+  if (typeof window === "undefined" || !providerId) return 0;
+  try {
+    const raw = localStorage.getItem(SW_HEALTH_KEY);
+    if (!raw) return 0;
+    const data = JSON.parse(raw);
+    const entry = data?.[providerId];
+    if (!entry || Date.now() - (entry.updatedAt || 0) > SW_HEALTH_TTL_MS) {
+      return 0;
+    }
+    return Number(entry.fails) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function recordProviderHealth(providerId: string, ok: boolean): void {
+  if (typeof window === "undefined" || !providerId) return;
+  try {
+    const raw = localStorage.getItem(SW_HEALTH_KEY);
+    const data = raw ? JSON.parse(raw) : {};
+    const now = Date.now();
+    const prev = data[providerId] || { fails: 0, updatedAt: now };
+    if (ok) {
+      data[providerId] = { fails: 0, updatedAt: now };
+    } else {
+      const fresh = now - (prev.updatedAt || 0) < SW_HEALTH_TTL_MS;
+      data[providerId] = {
+        fails: (fresh ? prev.fails || 0 : 0) + 1,
+        updatedAt: now,
+      };
+    }
+    localStorage.setItem(SW_HEALTH_KEY, JSON.stringify(data));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function prewarmScraper(media: {
+  type: "movie" | "show";
+  tmdbId: string;
+  season?: number;
+  episode?: number;
+}): void {
+  if (typeof window === "undefined" || !media?.tmdbId) return;
+  const mediaType = media.type === "show" ? "tv" : "movie";
+  const s = mediaType === "tv" ? Number(media.season) || 1 : 0;
+  const e = mediaType === "tv" ? Number(media.episode) || 1 : 0;
+  const key = `${mediaType}:${media.tmdbId}:${s}:${e}`;
+  if (prewarmedKeys.has(key)) return;
+  prewarmedKeys.add(key);
+
+  try {
+    const { ts, sig } = signScraperRequest(mediaType, String(media.tmdbId));
+    const params = new URLSearchParams({ _ts: ts, _sig: sig, _enc: "1" });
+    const path =
+      mediaType === "tv"
+        ? `/scrape/tv/${encodeURIComponent(media.tmdbId)}/${s}/${e}`
+        : `/scrape/movie/${encodeURIComponent(media.tmdbId)}`;
+
+    fetch(`${SCRAPER_API_BASE}${path}?${params.toString()}`, {
+      method: "GET",
+      mode: "cors",
+      credentials: "omit",
+      priority: "low",
+    } as RequestInit).catch(() => {
+      prewarmedKeys.delete(key);
+    });
+  } catch {
+    prewarmedKeys.delete(key);
+  }
+}
+
 function buildFileQualitiesStream(
   fileSources: any[],
   payload: any,
   captions: Caption[],
 ): Stream {
+  const hevcOk = supportsHevcPlaybackSync();
+  const nonHevc = fileSources.filter((s) => !isLikelyHevc4kSource(s));
+  const candidateSources = !hevcOk && nonHevc.length > 0 ? nonHevc : fileSources;
+
   const qualities: Partial<Record<Qualities, StreamFile>> = {};
-  fileSources.forEach((s) => {
+  candidateSources.forEach((s) => {
     const qKey = mapQualityKey(s.quality);
     if (!qualities[qKey]) {
       qualities[qKey] = {
@@ -939,14 +1072,14 @@ function buildFileQualitiesStream(
     }
   });
 
-  if (Object.keys(qualities).length === 0 && fileSources[0]) {
+  if (Object.keys(qualities).length === 0 && candidateSources[0]) {
     qualities.unknown = {
       type: "mp4",
-      url: fileSources[0].url,
+      url: candidateSources[0].url,
     };
   }
 
-  const primary = fileSources[0];
+  const primary = candidateSources[0] || fileSources[0];
   const streamHeaders = primary.headers || payload.headers || undefined;
   return {
     id: primary.id || "primary",
@@ -1211,6 +1344,7 @@ async function runAllViaSse(
       } else if (evt.type === "success") {
         const stream = convertApiPayloadToStream(evt);
         const sid = evt.provider || evt.sourceId || "movies-scrapper";
+        recordProviderHealth(sid, Boolean(stream));
         if (stream) {
           output = {
             sourceId: sid,
@@ -1341,7 +1475,13 @@ export function makeProviders(_ops?: ProviderMakerOptions): ProviderControls {
       const targetOrder =
         Array.isArray(sourceOrder) && sourceOrder.length > 0
           ? sourceOrder
-          : activeProvidersList.map((p) => p.id);
+          : [...activeProvidersList]
+              .sort(
+                (a, b) =>
+                  getProviderHealthPenalty(a.id) -
+                  getProviderHealthPenalty(b.id),
+              )
+              .map((p) => p.id);
 
       if (targetOrder.length === 0) {
         events?.init?.({ sourceIds: [] });

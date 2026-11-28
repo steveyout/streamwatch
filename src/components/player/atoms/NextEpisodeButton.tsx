@@ -5,6 +5,7 @@ import { useAsync } from "react-use";
 
 import { getMetaFromId } from "@/backend/metadata/getmeta";
 import { MWMediaType, MWSeasonMeta } from "@/backend/metadata/types/mw";
+import { prewarmScraper } from "@/backend/providers/scraperApi";
 import { Button } from "@/components/buttons/Button";
 import { Icon, Icons } from "@/components/Icon";
 import { usePlayerMeta } from "@/components/player/hooks/usePlayerMeta";
@@ -135,6 +136,7 @@ export function NextEpisodeButton(props: {
 
   let show = false;
   const hasAutoplayed = useRef(false);
+  const prewarmedNextRef = useRef("");
   if (showingState === "always") show = true;
   else if (showingState === "hover" && props.controlsShowing) show = true;
   if (isHidden || status !== "playing" || duration === 0) show = false;
@@ -151,6 +153,36 @@ export function NextEpisodeButton(props: {
     : meta?.episodes?.find(
         (v) => v.number === (meta?.episode?.number ?? 0) + 1,
       );
+
+  useEffect(() => {
+    if (metaType !== "show" || !meta?.tmdbId || !nextEp) return;
+    if (duration > 60 && (duration - time <= 90 || props.forceShow)) {
+      const targetSeason =
+        isLastEpisode && nextSeason
+          ? nextSeason.number
+          : (meta?.season?.number ?? 1);
+      const key = `${meta.tmdbId}:${targetSeason}:${nextEp.number}`;
+      if (prewarmedNextRef.current !== key) {
+        prewarmedNextRef.current = key;
+        prewarmScraper({
+          type: "show",
+          tmdbId: meta.tmdbId,
+          season: targetSeason,
+          episode: nextEp.number,
+        });
+      }
+    }
+  }, [
+    metaType,
+    meta?.tmdbId,
+    meta?.season?.number,
+    nextEp,
+    isLastEpisode,
+    nextSeason,
+    duration,
+    time,
+    props.forceShow,
+  ]);
 
   const loadNextEpisode = useCallback(() => {
     if (!meta || !nextEp) return;
